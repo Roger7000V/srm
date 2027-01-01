@@ -1,0 +1,155 @@
+name: Build and Test
+
+on:
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+jobs:
+    build:
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    # Each runner builds its own architecture first, then any extra targets
+                    - {os: ubuntu-latest, name: linux-x86, native: linux-gnu-x86_64,
+                       extra: linux-gnu-x86, packages: gcc-multilib}
+                    - {os: ubuntu-24.04-arm, name: linux-arm, native: linux-gnu-arm64,
+                       extra: linux-gnu-armv7,
+                       packages: qemu-user gcc-arm-linux-gnueabihf libc6-dev-armhf-cross}
+                    - {os: windows-latest, name: win-x86, native: win-x86_64,
+                       extra: win-x86, ext: .exe, xmake_args: -p mingw -a x86_64}
+                    - {os: windows-11-arm, name: win-arm64, native: win-arm64,
+                       ext: .exe, xmake_args: -p mingw -a arm64}
+                    - {os: macos-latest, name: macos, native: macos-arm64, extra: macos-x86_64}
+
+        name: ${{ matrix.name }}
+        runs-on: ${{ matrix.os }}
+        env:
+            TARGET: srm${{ matrix.ext }}
+            DIST: dist
+            X86_DIR: build/linux/i386/release
+
+        steps:
+            - uses: actions/checkout@v6
+
+            - name: Install Linux build dependencies
+              if: matrix.packages
+              run: |
+                  sudo apt-get update -qq
+                  sudo apt-get install -y --no-install-recommends ${{ matrix.packages }}
+
+            - uses: xmake-io/github-action-setup-xmake@v1
+              with:
+                  xmake-version: '>=2.8.7'
+
+            - name: Install MinGW GCC for Windows ARM64
+              if: matrix.name == 'win-arm64'
+              run: |
+                  # GitHub's latest release endpoint skips Arm's weekly prereleases
+                  $repo = 'arm/gnu-toolchain-for-windows-on-arm64'
+                  $releases = Invoke-RestMethod "https://api.github.com/repos/$repo/releases"
+                  $asset = $releases | Sort-Object published_at -Descending |
+                      ForEach-Object { $_.assets } |
+                      Where-Object name -Match '^aarch64-w64-mingw32-[0-9.]+\.zip$' |
+                      Select-Object -First 1
+
+                  if (!$asset.digest) { throw 'Missing MinGW-w64 archive or checksum' }
+                  curl.exe -fsSL --retry 3 $asset.browser_download_url -o gcc.zip
+                  $sha256 = (Get-FileHash gcc.zip -Algorithm SHA256).Hash
+                  if ("sha256:$sha256" -ne $asset.digest) {
+                      throw 'Bad SHA256'
+                  }
+
+                  $mingw = 'C:/mingw-arm64'
+                  Expand-Archive gcc.zip $mingw
+                  "$mingw/bin" >> $env:GITHUB_PATH
+
+            - name: Build and test the native architecture
+              run: xmake f -y ${{ matrix.xmake_args }} && xmake test -v
+
+            - name: Stage the native executable
+              shell: bash
+              run: |
+                  # Separate folders keep the executable name the same in every ZIP
+                  mkdir -p "$DIST"/{native,extra,musl}
+                  echo "NAME=${TARGET%.exe}" >> "$GITHUB_ENV"
+                  cp build/*/*/release/"$TARGET" "$DIST/native/"
+
+            - name: Build and test Linux x86 with glibc and musl
+              if: matrix.name == 'linux-x86'
+              run: |
+                  xmake f -cy -a i386
+                  xmake test -v
+                  cp "$X86_DIR/$TARGET" "$DIST/extra/"
+
+                  # Ubuntu and Alpine write to the same build path, so give Alpine its own copy
+                  alpine="$RUNNER_TEMP/alpine"
+                  mkdir "$alpine"
+                  cp -R src test xmake.lua "$alpine/"
+                  docker run --rm --platform linux/386 -v "$alpine:/src" -w /src \
+                      -e XMAKE_ROOT=y -e X86_DIR -e TARGET alpine:3.25 sh -ec '
+                          apk add --no-cache build-base linux-headers xmake
+                          xmake f -a i386 -y
+                          xmake test -v
+                          readelf -l "$X86_DIR/$TARGET" | grep -F /lib/ld-musl-i386.so.1
+                      '
+                  cp "$alpine/$X86_DIR/$TARGET" "$DIST/musl/"
+
+            - name: Cross-compile ARMv7 and test with QEMU
+              if: matrix.name == 'linux-arm'
+              run: |
+                  xmake f -cy -a armv7 --cc=arm-linux-gnueabihf-gcc
+                  xmake build test
+                  export QEMU_LD_PREFIX=/usr/arm-linux-gnueabihf
+                  export TARGET_DIR="$PWD/build/linux/armv7/release"
+                  cp "$TARGET_DIR/$TARGET" "$DIST/extra/"
+
+                  # The test runs ../srm, so both the test and srm need QEMU to run ARMv7 code
+                  cd "$RUNNER_TEMP"
+                  printf '#!/bin/sh\nexec qemu-arm "$TARGET_DIR/$TARGET" "$@"\n' >"$TARGET"
+                  chmod +x "$TARGET"
+                  qemu-arm "$TARGET_DIR/test"
+
+            - name: Build and test Windows x86
+              if: matrix.name == 'win-x86'
+              shell: bash
+              run: |
+                  # Only the 64-bit MinGW compiler is on PATH
+                  xmake f -cy -p mingw -a i386 --mingw=C:/mingw32
+                  xmake test -v
+                  cp build/mingw/i386/release/"$TARGET" "$DIST/extra/"
+
+            - name: Build Intel macOS and test with Rosetta
+              if: matrix.name == 'macos'
+              run: |
+                  xmake f -cy -a x86_64
+                  xmake build test
+                  dir=build/macosx/x86_64/release
+                  cp "$dir/$TARGET" "$DIST/extra/"
+                  cd "$dir"
+                  /usr/bin/arch -x86_64 ./test
+
+            - name: Upload native executable
+              uses: actions/upload-artifact@v7
+              with:
+                  name: ${{ env.NAME }}-${{ matrix.native }}
+                  path: ${{ env.DIST }}/native/${{ env.TARGET }}
+                  if-no-files-found: error
+
+            - name: Upload extra architecture
+              if: matrix.extra
+              uses: actions/upload-artifact@v7
+              with:
+                  name: ${{ env.NAME }}-${{ matrix.extra }}
+                  path: ${{ env.DIST }}/extra/${{ env.TARGET }}
+                  if-no-files-found: error
+
+            - name: Upload Alpine x86
+              if: matrix.name == 'linux-x86'
+              uses: actions/upload-artifact@v7
+              with:
+                  name: ${{ env.NAME }}-linux-musl-x86
+                  path: ${{ env.DIST }}/musl/${{ env.TARGET }}
+                  if-no-files-found: error
